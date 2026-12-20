@@ -80,3 +80,117 @@ static void print_sys_error(const char *action, const char *target) {
 
     errno = saved_errno;
 }
+
+/*
+ * print_usage:
+ * Prints CLI usage instructions to STDERR_FILENO when argc is invalid.
+ */
+static void print_usage(const char *prog_name) {
+    (void)write_str(STDERR_FILENO, "Usage: ");
+    (void)write_str(STDERR_FILENO, prog_name);
+    (void)write_str(STDERR_FILENO, " <source_file> <destination_file> [buffer_size]\n");
+}
+
+/*
+ * parse_buffer_size:
+ * Converts the optional [buffer_size] CLI argument using strtol() and
+ * validates that it is a strict integer within [MIN_BUFFER_SIZE, MAX_BUFFER_SIZE]
+ * (64 bytes to 1,048,576 bytes / 1 MiB).
+ *
+ * Returns 0 on success (storing result in *out_size), or -1 on invalid input.
+ */
+static int parse_buffer_size(const char *arg, size_t *out_size) {
+    char *endptr = NULL;
+    long val;
+
+    if (arg == NULL || arg[0] == '\0') {
+        (void)write_str(STDERR_FILENO, "Error: buffer_size must be a valid integer between 64 and 1048576.\n");
+        return -1;
+    }
+
+    errno = 0;
+    val = strtol(arg, &endptr, 10);
+
+    /* Reject overflow/underflow, trailing non-numeric characters, or out-of-range values */
+    if (errno == ERANGE || endptr == arg || *endptr != '\0' ||
+        val < (long)MIN_BUFFER_SIZE || val > (long)MAX_BUFFER_SIZE) {
+        (void)write_str(STDERR_FILENO, "Error: buffer_size must be an integer between 64 and 1048576 bytes.\n");
+        return -1;
+    }
+
+    *out_size = (size_t)val;
+    return 0;
+}
+
+/*
+ * open_and_validate_source:
+ * Opens the source file with O_RDONLY, queries its metadata via fstat(),
+ * and ensures it is a regular file (S_ISREG) rather than a directory or
+ * special device file.
+ *
+ * Returns the open file descriptor (>= 0) on success, or -1 on failure.
+ */
+static int open_and_validate_source(const char *src_path, struct stat *src_stat) {
+    /* O_RDONLY: open source strictly for reading */
+    int src_fd = open(src_path, O_RDONLY);
+    if (src_fd < 0) {
+        print_sys_error("Failed to open source file", src_path);
+        return -1;
+    }
+
+    /* fstat() operates on the open fd, avoiding TOCTOU races */
+    if (fstat(src_fd, src_stat) < 0) {
+        print_sys_error("Failed to inspect source file metadata", src_path);
+        (void)close(src_fd);
+        return -1;
+    }
+
+    /* Reject directories, FIFOs, sockets, or device nodes */
+    if (!S_ISREG(src_stat->st_mode)) {
+        (void)write_str(STDERR_FILENO, "Error: Source '");
+        (void)write_str(STDERR_FILENO, src_path);
+        (void)write_str(STDERR_FILENO, "' is not a regular file.\n");
+        (void)close(src_fd);
+        return -1;
+    }
+
+    return src_fd;
+}
+
+/*
+ * check_destination_status:
+ * Inspects the destination path with stat() to determine:
+ *   1. Whether the destination already exists (*dst_exists = 1 or 0).
+ *   2. Whether source and destination refer to the exact same file (self-overwrite),
+ *      checked reliably by comparing device ID (st_dev) and inode number (st_ino).
+ *
+ * Returns 0 on success (safe to proceed), or -1 on error / self-overwrite.
+ */
+static int check_destination_status(const struct stat *src_stat,
+                                    const char *dst_path,
+                                    int *dst_exists) {
+    struct stat dst_stat;
+
+    if (stat(dst_path, &dst_stat) == 0) {
+        /* Destination exists: verify it is not the exact same file as source */
+        if (src_stat->st_dev == dst_stat.st_dev &&
+            src_stat->st_ino == dst_stat.st_ino) {
+            (void)write_str(STDERR_FILENO,
+                            "Error: Source and destination refer to the same file (self-overwrite prevented).\n");
+            return -1;
+        }
+        *dst_exists = 1;
+        return 0;
+    }
+
+    if (errno == ENOENT) {
+        /* Destination does not exist yet — safe to create */
+        *dst_exists = 0;
+        return 0;
+    }
+
+    /* Unexpected stat() error (e.g., EACCES on parent directory, ENOTDIR) */
+    print_sys_error("Failed to check destination path", dst_path);
+    return -1;
+}
+
