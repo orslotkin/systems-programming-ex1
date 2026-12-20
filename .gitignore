@@ -1,0 +1,4 @@
+.DS_Store
+*.o
+sparse_input_10mb.txt
+*.bin
