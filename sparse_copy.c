@@ -194,3 +194,97 @@ static int check_destination_status(const struct stat *src_stat,
     return -1;
 }
 
+/*
+ * prompt_overwrite:
+ * Interactively asks the user whether to overwrite an existing destination file.
+ * Uses only write() to STDOUT_FILENO and read() from STDIN_FILENO.
+ * Repeats the question on invalid input or empty lines until 'y'/'Y', 'n'/'N',
+ * or EOF is received.
+ *
+ * Returns:
+ *   1  -> User confirmed overwrite ('y' or 'Y').
+ *   0  -> User declined ('n', 'N', or EOF); caller should exit cleanly with code 0.
+ *  -1  -> I/O error while prompting or reading from stdin.
+ */
+static int prompt_overwrite(const char *dst_path) {
+    if (write_str(STDOUT_FILENO, "Destination file '") < 0 ||
+        write_str(STDOUT_FILENO, dst_path) < 0 ||
+        write_str(STDOUT_FILENO, "' already exists. Copying will overwrite its contents.\n") < 0) {
+        print_sys_error("Failed to write overwrite warning to stdout", NULL);
+        return -1;
+    }
+
+    for (;;) {
+        char ch = '\0';
+        char first_char = '\0';
+        size_t line_len = 0;
+        ssize_t n;
+
+        if (write_str(STDOUT_FILENO, "Do you want to continue? (y/n): ") < 0) {
+            print_sys_error("Failed to write prompt to stdout", NULL);
+            return -1;
+        }
+
+        /* Read an entire line from STDIN_FILENO until '\n' or EOF */
+        for (;;) {
+            n = read(STDIN_FILENO, &ch, 1);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                print_sys_error("Failed to read user response from stdin", NULL);
+                return -1;
+            }
+            if (n == 0) {
+                /* EOF reached on stdin */
+                if (line_len == 0) {
+                    (void)write_str(STDOUT_FILENO, "\nCopy operation aborted by user.\n");
+                    return 0;
+                }
+                break;
+            }
+            if (ch == '\n') {
+                break;
+            }
+            if (ch == '\r') {
+                continue; /* Ignore CR in CRLF line endings */
+            }
+            if (line_len == 0) {
+                first_char = ch;
+            }
+            line_len++;
+        }
+
+        /* Accept strictly a single 'y'/'Y' or 'n'/'N' character on the line */
+        if (line_len == 1 && (first_char == 'y' || first_char == 'Y')) {
+            return 1;
+        }
+        if (line_len == 1 && (first_char == 'n' || first_char == 'N')) {
+            (void)write_str(STDOUT_FILENO, "Copy operation aborted by user.\n");
+            return 0;
+        }
+        /* Any other input (empty line or invalid characters): loop and re-prompt */
+    }
+}
+
+/*
+ * open_destination:
+ * Opens the destination file for writing:
+ *   - If dst_exists == 0: uses O_WRONLY | O_CREAT | O_EXCL to create a new file
+ *     atomically without clobbering a file created concurrently.
+ *   - If dst_exists == 1 (after user confirmation): uses O_WRONLY | O_CREAT | O_TRUNC
+ *     to truncate and overwrite the existing file.
+ *
+ * Returns the open file descriptor (>= 0) on success, or -1 on failure.
+ */
+static int open_destination(const char *dst_path, int dst_exists) {
+    int flags = dst_exists ? (O_WRONLY | O_CREAT | O_TRUNC)
+                           : (O_WRONLY | O_CREAT | O_EXCL);
+    int dst_fd = open(dst_path, flags, 0600);
+    if (dst_fd < 0) {
+        print_sys_error("Failed to open destination file", dst_path);
+        return -1;
+    }
+    return dst_fd;
+}
+
