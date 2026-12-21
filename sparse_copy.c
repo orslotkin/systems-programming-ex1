@@ -288,3 +288,199 @@ static int open_destination(const char *dst_path, int dst_exists) {
     return dst_fd;
 }
 
+/*
+ * is_sparse_byte:
+ * Per specification, a "sparse byte" is either ASCII '0' (0x30 / decimal 48)
+ * or binary NULL '\0' (0x00). Any other byte is real data that must be written.
+ */
+static int is_sparse_byte(unsigned char b) {
+    return (b == (unsigned char)'0' || b == (unsigned char)'\0');
+}
+
+/*
+ * copy_sparse_file:
+ * Core sparse-copy algorithm:
+ *   1. Reads chunks of up to `buffer_size` bytes from `src_fd` using read(),
+ *      accumulating `total_bytes_read`.
+ *   2. Performs run-length scanning within the buffer:
+ *      - Zero Run (contiguous '0' or '\0' bytes): skips forward in `dst_fd`
+ *        with a single lseek(dst_fd, zero_len, SEEK_CUR) call to create a hole.
+ *      - Data Run (contiguous non-sparse bytes): writes the entire run with
+ *        write_all() (handling partial writes and EINTR).
+ *   3. After EOF, calls ftruncate(dst_fd, total_bytes_read) to fix the final
+ *      logical size (critical when the file ends with a trailing zero run),
+ *      and fchmod(dst_fd, src_mode & 0777) to preserve source permissions.
+ *
+ * Returns 0 on success, or -1 on error.
+ */
+static int copy_sparse_file(int src_fd,
+                            int dst_fd,
+                            size_t buffer_size,
+                            mode_t src_mode,
+                            const char *src_path,
+                            const char *dst_path) {
+    unsigned char *buf = (unsigned char *)malloc(buffer_size);
+    off_t total_bytes_read = 0;
+
+    if (buf == NULL) {
+        print_sys_error("Failed to allocate copy buffer", NULL);
+        return -1;
+    }
+
+    for (;;) {
+        ssize_t bytes_read = read(src_fd, buf, buffer_size);
+        if (bytes_read < 0) {
+            if (errno == EINTR) {
+                continue; /* Retry read if interrupted by signal */
+            }
+            print_sys_error("Failed to read from source file", src_path);
+            free(buf);
+            return -1;
+        }
+
+        if (bytes_read == 0) {
+            break; /* EOF reached */
+        }
+
+        total_bytes_read += (off_t)bytes_read;
+
+        /* Run-length scan within the current buffer to minimize system calls */
+        size_t i = 0;
+        while (i < (size_t)bytes_read) {
+            if (is_sparse_byte(buf[i])) {
+                size_t zero_len = 1;
+                while (i + zero_len < (size_t)bytes_read &&
+                       is_sparse_byte(buf[i + zero_len])) {
+                    zero_len++;
+                }
+
+                /*
+                 * SEEK_CUR advances the file offset relative to the current
+                 * position without allocating physical disk blocks (creating a hole).
+                 */
+                if (lseek(dst_fd, (off_t)zero_len, SEEK_CUR) == (off_t)-1) {
+                    print_sys_error("Failed to seek in destination file", dst_path);
+                    free(buf);
+                    return -1;
+                }
+                i += zero_len;
+            } else {
+                size_t data_len = 1;
+                while (i + data_len < (size_t)bytes_read &&
+                       !is_sparse_byte(buf[i + data_len])) {
+                    data_len++;
+                }
+
+                /* Write the entire contiguous non-zero run in one write_all() call */
+                if (write_all(dst_fd, buf + i, data_len) < 0) {
+                    print_sys_error("Failed to write to destination file", dst_path);
+                    free(buf);
+                    return -1;
+                }
+                i += data_len;
+            }
+        }
+    }
+
+    free(buf);
+
+    /*
+     * Trailing Hole Handling:
+     * If the source ended with sparse bytes, the last operation was lseek()
+     * with no subsequent write(), so the filesystem has not updated st_size yet.
+     * ftruncate() sets the exact logical file size while keeping the trailing hole sparse.
+     */
+    if (ftruncate(dst_fd, total_bytes_read) < 0) {
+        print_sys_error("Failed to set final size with ftruncate", dst_path);
+        return -1;
+    }
+
+    /* Preserve the permission bits (rwx for user/group/other) of the source file */
+    if (fchmod(dst_fd, src_mode & 0777) < 0) {
+        print_sys_error("Failed to preserve permissions with fchmod", dst_path);
+        return -1;
+    }
+
+    return 0;
+}
+
+int main(int argc, char *argv[]) {
+    const char *src_path;
+    const char *dst_path;
+    size_t buffer_size = DEFAULT_BUFFER_SIZE;
+    struct stat src_stat;
+    int src_fd = -1;
+    int dst_fd = -1;
+    int dst_exists = 0;
+    int exit_code = 0;
+
+    /* Validate argument count: must be 2 or 3 arguments after program name */
+    if (argc != 3 && argc != 4) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    src_path = argv[1];
+    dst_path = argv[2];
+
+    /* Parse optional [buffer_size] argument if provided */
+    if (argc == 4) {
+        if (parse_buffer_size(argv[3], &buffer_size) < 0) {
+            return 1;
+        }
+    }
+
+    /* Open and validate source file (exists, readable, regular file) */
+    src_fd = open_and_validate_source(src_path, &src_stat);
+    if (src_fd < 0) {
+        return 1;
+    }
+
+    /* Check if destination exists and guard against self-overwrite */
+    if (check_destination_status(&src_stat, dst_path, &dst_exists) < 0) {
+        (void)close(src_fd);
+        return 1;
+    }
+
+    /* Interactive overwrite confirmation if destination already exists */
+    if (dst_exists) {
+        int decision = prompt_overwrite(dst_path);
+        if (decision < 0) {
+            (void)close(src_fd);
+            return 1;
+        }
+        if (decision == 0) {
+            /* User declined overwrite: exit cleanly with code 0 */
+            if (close(src_fd) < 0) {
+                print_sys_error("Failed to close source file", src_path);
+                return 1;
+            }
+            return 0;
+        }
+    }
+
+    /* Open destination file (O_EXCL if new, O_TRUNC if overwrite confirmed) */
+    dst_fd = open_destination(dst_path, dst_exists);
+    if (dst_fd < 0) {
+        (void)close(src_fd);
+        return 1;
+    }
+
+    /* Execute sparse copy with run-length scanning, ftruncate(), and fchmod() */
+    if (copy_sparse_file(src_fd, dst_fd, buffer_size, src_stat.st_mode, src_path, dst_path) < 0) {
+        exit_code = 1;
+    }
+
+    /* Always close both file descriptors and check close() return values */
+    if (close(dst_fd) < 0) {
+        print_sys_error("Failed to close destination file", dst_path);
+        exit_code = 1;
+    }
+    if (close(src_fd) < 0) {
+        print_sys_error("Failed to close source file", src_path);
+        exit_code = 1;
+    }
+
+    return exit_code;
+}
+
